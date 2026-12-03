@@ -24,7 +24,6 @@
 .DS_Store
 *.pem
 service-account*.json
-.github/token.md
 
 # debug
 npm-debug.log*
