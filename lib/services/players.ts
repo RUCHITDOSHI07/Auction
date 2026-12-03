@@ -8,6 +8,7 @@ import { downloadGoogleDriveImage } from "@/lib/storage/google-drive";
 import { cloudinaryPublicIdFromUrl, isCloudinaryImageUrl, isManagedCloudinaryPublicId } from "@/lib/storage/image-url";
 import { deleteImage, uploadImage } from "@/lib/storage/cloudinary";
 import { createUniqueImagePublicId } from "@/lib/storage/cloudinary-core";
+import { normalizeTournamentPlayerCategory } from "@/lib/auction/category-rules";
 
 export type MongoPlayer = Omit<Player, "createdAt" | "updatedAt"> & {
   createdAt?: Date;
@@ -22,6 +23,7 @@ type ImportCandidate = {
   existing?: PlayerDocument;
   failure?: string;
 };
+type ImportCandidateResult = Pick<BulkPlayerImportResult, "inserted" | "updated" | "unchanged" | "imagesUploaded" | "imagesUpdated" | "imagesSkipped" | "imageFailures" | "rowFailures">;
 
 export type BulkPlayerImportResult = {
   processed: number;
@@ -67,6 +69,22 @@ function removeUndefinedFields(data: Record<string, unknown>) {
   );
 }
 
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  mapper: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (nextIndex < items.length) {
+      const index = nextIndex++;
+      results[index] = await mapper(items[index], index);
+    }
+  }));
+  return results;
+}
+
 function normalizePlayerInput(input: PlayerInput) {
   const gender = normalizePlayerGender(input.gender);
   if (!gender) {
@@ -77,6 +95,7 @@ function normalizePlayerInput(input: PlayerInput) {
 
   return removeUndefinedFields({
     ...input,
+    category: normalizeTournamentPlayerCategory(input.category) ?? input.category,
     gender,
     id: undefined,
     playerCode: undefined,
@@ -307,28 +326,23 @@ export async function bulkUpsertPlayers(
   }, 0);
   const reservedIds = await reservePlayerIds(newPlayers.length, highestExistingId);
   let newPlayerIndex = 0;
-  let inserted = 0;
-  let updated = 0;
-  let unchanged = 0;
-  let imagesUploaded = 0;
-  let imagesUpdated = 0;
-  let imagesSkipped = 0;
-  const imageFailures: BulkPlayerImportResult["imageFailures"] = [];
-  const rowFailures: BulkPlayerImportResult["rowFailures"] = invalidNameFailures;
-
-  for (const candidate of candidates) {
+  const preparedCandidates = candidates.map((candidate) => {
+    const playerId = candidate.failure ? undefined : candidate.existing?.id ?? reservedIds[newPlayerIndex++];
+    return { candidate, playerId };
+  });
+  const rowFailures: BulkPlayerImportResult["rowFailures"] = [...invalidNameFailures];
+  const candidateResults = await mapWithConcurrency(preparedCandidates, 8, async ({ candidate, playerId }): Promise<ImportCandidateResult> => {
     const name = playerName(candidate.input);
     if (candidate.failure) {
-      rowFailures.push({ playerName: name, reason: candidate.failure });
-      continue;
+      return { inserted: 0, updated: 0, unchanged: 0, imagesUploaded: 0, imagesUpdated: 0, imagesSkipped: 0, imageFailures: [], rowFailures: [{ playerName: name, reason: candidate.failure }] };
     }
 
     const existing = candidate.existing;
-    const playerId = existing?.id ?? reservedIds[newPlayerIndex++];
     if (!playerId) {
-      rowFailures.push({ playerName: name, reason: "Unable to assign a permanent Player ID." });
-      continue;
+      return { inserted: 0, updated: 0, unchanged: 0, imagesUploaded: 0, imagesUpdated: 0, imagesSkipped: 0, imageFailures: [], rowFailures: [{ playerName: name, reason: "Unable to assign a permanent Player ID." }] };
     }
+    let imagesSkipped = 0;
+    const imageFailures: BulkPlayerImportResult["imageFailures"] = [];
     let importedPhoto: Awaited<ReturnType<typeof resolveImportedPhoto>> | undefined;
     const sourceUrl = typeof candidate.input.photoUrl === "string" ? candidate.input.photoUrl.trim() : "";
     if (sourceUrl) {
@@ -376,24 +390,10 @@ export async function bulkUpsertPlayers(
           console.error("Unable to clean up an image after a failed player import.", cleanupError);
         }
       }
-      rowFailures.push({
-        playerName: name,
-        reason: error instanceof Error ? error.message : "Unable to save this player.",
-      });
-      continue;
+      return { inserted: 0, updated: 0, unchanged: 0, imagesUploaded: 0, imagesUpdated: 0, imagesSkipped, imageFailures, rowFailures: [{ playerName: name, reason: error instanceof Error ? error.message : "Unable to save this player." }] };
     }
 
-    if (result.upsertedCount) inserted += 1;
-    else if (result.modifiedCount) updated += 1;
-    else unchanged += 1;
-
-    if (importedPhoto?.uploaded) imagesUploaded += 1;
-    if (
-      existing &&
-      importedPhoto &&
-      (existing.photoUrl !== importedPhoto.photoUrl ||
-        existing.cloudinaryPublicId !== importedPhoto.cloudinaryPublicId)
-    ) imagesUpdated += 1;
+    let rowFailure: BulkPlayerImportResult["rowFailures"][number] | undefined;
 
     const candidatePublicId = existing?.cloudinaryPublicId ?? cloudinaryPublicIdFromUrl(existing?.photoUrl, process.env.CLOUDINARY_CLOUD_NAME);
     const previousPublicId = isManagedCloudinaryPublicId(candidatePublicId, `pnpl/players/${playerId}`)
@@ -420,23 +420,56 @@ export async function bulkUpsertPlayers(
         publicRevisionUpdate("publicPlayerRevision"),
       );
     } catch (error) {
-      rowFailures.push({
+      rowFailure = {
         playerName: name,
         reason: `Player was saved, but the public image cache could not be refreshed: ${error instanceof Error ? error.message : "Cache refresh failed."}`,
-      });
+      };
     }
-  }
+    return {
+      inserted: result.upsertedCount ? 1 : 0,
+      updated: !result.upsertedCount && result.modifiedCount ? 1 : 0,
+      unchanged: !result.upsertedCount && !result.modifiedCount ? 1 : 0,
+      imagesUploaded: importedPhoto?.uploaded ? 1 : 0,
+      imagesUpdated: existing && importedPhoto && (
+        existing.photoUrl !== importedPhoto.photoUrl ||
+        existing.cloudinaryPublicId !== importedPhoto.cloudinaryPublicId
+      ) ? 1 : 0,
+      imagesSkipped,
+      imageFailures,
+      rowFailures: rowFailure ? [rowFailure] : [],
+    };
+  });
+
+  const totals = candidateResults.reduce((total, result) => ({
+    inserted: total.inserted + result.inserted,
+    updated: total.updated + result.updated,
+    unchanged: total.unchanged + result.unchanged,
+    imagesUploaded: total.imagesUploaded + result.imagesUploaded,
+    imagesUpdated: total.imagesUpdated + result.imagesUpdated,
+    imagesSkipped: total.imagesSkipped + result.imagesSkipped,
+    imageFailures: [...total.imageFailures, ...result.imageFailures],
+    rowFailures: [...total.rowFailures, ...result.rowFailures],
+  }), {
+    inserted: 0,
+    updated: 0,
+    unchanged: 0,
+    imagesUploaded: 0,
+    imagesUpdated: 0,
+    imagesSkipped: 0,
+    imageFailures: [] as BulkPlayerImportResult["imageFailures"],
+    rowFailures: [] as BulkPlayerImportResult["rowFailures"],
+  });
 
   return {
-    processed: inserted + updated + unchanged,
-    inserted,
-    updated,
-    unchanged,
+    processed: totals.inserted + totals.updated + totals.unchanged,
+    inserted: totals.inserted,
+    updated: totals.updated,
+    unchanged: totals.unchanged,
     duplicateRows,
-    imagesUploaded,
-    imagesUpdated,
-    imagesSkipped,
-    imageFailures,
-    rowFailures,
+    imagesUploaded: totals.imagesUploaded,
+    imagesUpdated: totals.imagesUpdated,
+    imagesSkipped: totals.imagesSkipped,
+    imageFailures: totals.imageFailures,
+    rowFailures: [...rowFailures, ...totals.rowFailures],
   };
 }

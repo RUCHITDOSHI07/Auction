@@ -6,7 +6,7 @@ import { bulkUpsertPlayers, getPlayerById, getPlayers } from "@/lib/services/pla
 import { findPlayerIdentityMatch, playerImportIdentity, playerImportName } from "@/lib/players/import-identity";
 import type { CompetitionGender } from "@/types/tournament";
 import type { PlayerInput } from "@/types/firestore";
-import { getTournamentCategoryBasePrice } from "@/lib/auction/category-rules";
+import { getTournamentCategoryBasePrice, normalizeTournamentPlayerCategory } from "@/lib/auction/category-rules";
 
 export interface TournamentPlayer {
   tournamentId: string;
@@ -127,17 +127,17 @@ export async function importPlayersIntoTournament(tournamentId: string, inputs: 
 
   const importResult = await bulkUpsertPlayers([...uniqueInputs.values()]);
   const importedPlayers = await getPlayers();
-  let linked = 0;
-  let processed = 0;
-  const rowFailures = [...invalidNameFailures, ...importResult.rowFailures];
-  for (const [key, input] of uniqueInputs) {
+  const linkResults = await Promise.all([...uniqueInputs].map(async ([key, input]) => {
     const match = findPlayerIdentityMatch(input, importedPlayers);
     if (!match.player) {
-      if (!match.ambiguous) rowFailures.push({
-        playerName: input.fullName ?? input.name ?? "Unnamed player",
-        reason: "Player master record could not be matched after import.",
-      });
-      continue;
+      return {
+        linked: 0,
+        processed: 0,
+        rowFailure: match.ambiguous ? undefined : {
+          playerName: input.fullName ?? input.name ?? "Unnamed player",
+          reason: "Player master record could not be matched after import.",
+        },
+      };
     }
     const playerId = match.player.id;
 
@@ -149,7 +149,7 @@ export async function importPlayersIntoTournament(tournamentId: string, inputs: 
           tournamentId,
           playerId,
           gender: cleanGender(input.gender),
-          category: input.category?.trim() || match.player.category || "Uncategorized",
+          category: normalizeTournamentPlayerCategory(input.category) ?? (input.category?.trim() || match.player.category || "Uncategorized"),
           basePrice: basePrices.get(key) ?? 0,
           updatedAt: now,
         },
@@ -157,15 +157,19 @@ export async function importPlayersIntoTournament(tournamentId: string, inputs: 
       },
       { upsert: true },
     );
-    if (result.upsertedCount) linked += 1;
-    processed += 1;
-  }
+    return { linked: result.upsertedCount, processed: 1, rowFailure: undefined };
+  }));
+  const rowFailures = [
+    ...invalidNameFailures,
+    ...importResult.rowFailures,
+    ...linkResults.flatMap((result) => result.rowFailure ? [result.rowFailure] : []),
+  ];
 
   return {
-    processed,
+    processed: linkResults.reduce((total, result) => total + result.processed, 0),
     created: importResult.inserted,
     updated: importResult.updated,
-    linked,
+    linked: linkResults.reduce((total, result) => total + result.linked, 0),
     duplicateRows,
     imagesUploaded: importResult.imagesUploaded,
     imagesUpdated: importResult.imagesUpdated,

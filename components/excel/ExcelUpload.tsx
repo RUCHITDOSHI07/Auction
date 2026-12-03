@@ -6,10 +6,12 @@ import * as XLSX from "xlsx";
 import { normalizePlayerGender } from "@/lib/players";
 import type { CompetitionGender } from "@/types/tournament";
 import { optimizedImageUrl } from "@/lib/storage/image-url";
+import { normalizeTournamentPlayerCategory } from "@/lib/auction/category-rules";
 
 const importColumns = ["Full Name","Gender","Age","Date of Birth","Wing - Flat Number (eg:- B-1701)","Phone Number","Upload Your Recent Photo","Have you played cricket before?","Role","Batting Preference","Bowling Preference","Insta-id","Category","Base Price"];
 type ImportIssue = { playerName:string; reason:string };
 type ImportSummary = { found:number; valid:number; warnings:number; errors:number; created:number; updated:number; imagesUploaded:number; imagesUpdated:number; imagesSkipped:number };
+type ImportResponse = {processed?:number;inserted?:number;created?:number;updated?:number;linked?:number;duplicateRows?:number;imagesUploaded?:number;imagesUpdated?:number;imagesSkipped?:number;imageFailures?:ImportIssue[];rowFailures?:ImportIssue[];error?:string};
 const emptySummary:ImportSummary = { found:0, valid:0, warnings:0, errors:0, created:0, updated:0, imagesUploaded:0, imagesUpdated:0, imagesSkipped:0 };
 
 function normalizeHeader(header:string){ return header.trim().toLowerCase().replace(/\s+/g," "); }
@@ -31,7 +33,8 @@ function getPhotoPreviewUrl(value:string){
 function toImportRow(row:Record<string,unknown>, categoryRules?:Partial<Record<CompetitionGender,boolean>>){
   const fullName=getCell(row,"Full Name"), genderValue=getCell(row,"Gender"), ageValue=getCell(row,"Age"), role=getCell(row,"Role");
   const gender=normalizePlayerGender(genderValue);
-  const category=getCell(row,"Category");
+  const rawCategory=getCell(row,"Category");
+  const category=normalizeTournamentPlayerCategory(rawCategory)??rawCategory;
   const usesCategoryPrices=gender ? categoryRules?.[gender]===true : false;
   const age=ageValue?toNumber(ageValue):undefined; const warnings:string[]=[]; const errors:string[]=[];
   if(!fullName)errors.push("Full Name is required");
@@ -57,19 +60,63 @@ export default function ExcelUpload({ importEndpoint="/api/players/import", back
 
   async function handleFile(file:File){
     setProcessing(true); setMessage(null); setImportIssues([]);
+    let parsedRows:ReturnType<typeof toImportRow>[]=[];
+    let validRows:ReturnType<typeof toImportRow>[]=[];
+    let confirmedResult:ImportResponse={
+      processed:0,inserted:0,created:0,updated:0,linked:0,duplicateRows:0,
+      imagesUploaded:0,imagesUpdated:0,imagesSkipped:0,imageFailures:[],rowFailures:[]
+    };
+    let requestsStarted=false;
     try{
       const workbook=XLSX.read(await file.arrayBuffer(),{type:"array",cellDates:false}); const sheet=workbook.Sheets[workbook.SheetNames[0]];
       if(!sheet)throw new Error("The workbook does not contain a worksheet.");
-      const rows=XLSX.utils.sheet_to_json<Record<string,unknown>>(sheet,{defval:""}); const parsed=rows.map(function(row){return toImportRow(row,categoryRules);}); const validRows=parsed.filter(function(item){return item.player!==null;});
-      const response=await fetch(importEndpoint,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({players:validRows.map(function(item){return item.player!;})})});
-      const result=await response.json() as {processed?:number;inserted?:number;created?:number;updated?:number;linked?:number;duplicateRows?:number;imagesUploaded?:number;imagesUpdated?:number;imagesSkipped?:number;imageFailures?:ImportIssue[];rowFailures?:ImportIssue[];error?:string};
-      if(!response.ok)throw new Error(result.error??"Unable to import players.");
-      setPreviewRows(parsed.map(function(item){return item.row;}));
-      setSummary({found:parsed.length,valid:result.processed??validRows.length,warnings:parsed.reduce(function(n,item){return n+item.warnings.length;},0)+(result.duplicateRows??0),errors:parsed.reduce(function(n,item){return n+item.errors.length;},0)+(result.rowFailures?.length??0),created:result.created??result.inserted??0,updated:result.updated??0,imagesUploaded:result.imagesUploaded??0,imagesUpdated:result.imagesUpdated??0,imagesSkipped:result.imagesSkipped??0});
-      setImportIssues([...(result.imageFailures??[]),...(result.rowFailures??[])]);
-      setMessage(`Imported ${result.processed??validRows.length} player records${(result.linked??0)>0?` and linked ${result.linked} to this tournament`:""}. ${result.created??result.inserted??0} new permanent IDs; ${result.updated??0} existing players updated.`);
-      onImportComplete?.();
-    }catch(error){setSummary(emptySummary);setMessage(error instanceof Error?error.message:"Unable to read this file.");}
+      const rows=XLSX.utils.sheet_to_json<Record<string,unknown>>(sheet,{defval:""});
+      parsedRows=rows.map(function(row){return toImportRow(row,categoryRules);});
+      validRows=parsedRows.filter(function(item){return item.player!==null;});
+      setPreviewRows(parsedRows.map(function(item){return item.row;}));
+      for(let offset=0;offset<validRows.length;offset+=8){
+        requestsStarted=true;
+        const batch=validRows.slice(offset,offset+8);
+        const response=await fetch(importEndpoint,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({players:batch.map(function(item){return item.player!;})})});
+        const responseBody=await response.text();
+        let result:ImportResponse;
+        try{
+          result=JSON.parse(responseBody) as ImportResponse;
+        }catch{
+          const detail=responseBody.trim().replace(/<[^>]*>/g," ").replace(/\s+/g," ").slice(0,240);
+          throw new Error(detail?`Import failed (HTTP ${response.status}): ${detail}`:`Import failed (HTTP ${response.status}) with an invalid server response.`);
+        }
+        if(!response.ok)throw new Error(result.error??`Import failed (HTTP ${response.status}).`);
+        confirmedResult={
+          processed:(confirmedResult.processed??0)+(result.processed??0),
+          inserted:(confirmedResult.inserted??0)+(result.inserted??0),
+          created:(confirmedResult.created??0)+(result.created??result.inserted??0),
+          updated:(confirmedResult.updated??0)+(result.updated??0),
+          linked:(confirmedResult.linked??0)+(result.linked??0),
+          duplicateRows:(confirmedResult.duplicateRows??0)+(result.duplicateRows??0),
+          imagesUploaded:(confirmedResult.imagesUploaded??0)+(result.imagesUploaded??0),
+          imagesUpdated:(confirmedResult.imagesUpdated??0)+(result.imagesUpdated??0),
+          imagesSkipped:(confirmedResult.imagesSkipped??0)+(result.imagesSkipped??0),
+          imageFailures:[...(confirmedResult.imageFailures??[]),...(result.imageFailures??[])],
+          rowFailures:[...(confirmedResult.rowFailures??[]),...(result.rowFailures??[])]
+        };
+      }
+      const warnings=parsedRows.reduce(function(n,item){return n+item.warnings.length;},0)+(confirmedResult.duplicateRows??0);
+      const errors=parsedRows.reduce(function(n,item){return n+item.errors.length;},0)+(confirmedResult.rowFailures?.length??0);
+      const created=confirmedResult.created??confirmedResult.inserted??0;
+      setSummary({found:parsedRows.length,valid:confirmedResult.processed??validRows.length,warnings,errors,created,updated:confirmedResult.updated??0,imagesUploaded:confirmedResult.imagesUploaded??0,imagesUpdated:confirmedResult.imagesUpdated??0,imagesSkipped:confirmedResult.imagesSkipped??0});
+      setImportIssues([...(confirmedResult.imageFailures??[]),...(confirmedResult.rowFailures??[])]);
+      setMessage(`Imported ${confirmedResult.processed??validRows.length} player records${(confirmedResult.linked??0)>0?` and linked ${confirmedResult.linked} to this tournament`:""}. ${created} new permanent IDs; ${confirmedResult.updated??0} existing players updated.`);
+      if(requestsStarted)onImportComplete?.();
+    }catch(error){
+      const warnings=parsedRows.reduce(function(n,item){return n+item.warnings.length;},0)+(confirmedResult.duplicateRows??0);
+      const errors=parsedRows.reduce(function(n,item){return n+item.errors.length;},0)+(confirmedResult.rowFailures?.length??0)+(requestsStarted?1:0);
+      setSummary({found:parsedRows.length,valid:confirmedResult.processed??0,warnings,errors,created:confirmedResult.created??confirmedResult.inserted??0,updated:confirmedResult.updated??0,imagesUploaded:confirmedResult.imagesUploaded??0,imagesUpdated:confirmedResult.imagesUpdated??0,imagesSkipped:confirmedResult.imagesSkipped??0});
+      setImportIssues([...(confirmedResult.imageFailures??[]),...(confirmedResult.rowFailures??[])]);
+      const detail=error instanceof Error?error.message:"Unable to read this file.";
+      setMessage(requestsStarted?`Import stopped after confirming ${confirmedResult.processed??0} of ${validRows.length} valid players. ${detail}`:detail);
+      if(requestsStarted)onImportComplete?.();
+    }
     finally{setProcessing(false);}
   }
 
