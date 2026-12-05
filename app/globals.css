@@ -1926,7 +1926,7 @@ h1,h2,h3 { font-family:"Bahnschrift SemiBold","Bahnschrift","Aptos Display","Seg
   padding-left:clamp(.8rem,1.5vw,1.2rem);
 }
 .public-live-room .public-player-details h1 {
-  font-size:clamp(2.2rem,3vw,3rem);
+  font-size:clamp(2.5rem,3.4vw,3.5rem);
   line-height:1.12;
 }
 .public-live-room .public-player-summary,
@@ -1943,12 +1943,12 @@ h1,h2,h3 { font-family:"Bahnschrift SemiBold","Bahnschrift","Aptos Display","Seg
 }
 .public-live-room .public-player-meta small,
 .public-live-room .public-player-attributes small {
-  font-size:.72rem;
+  font-size:.78rem;
 }
 .public-live-room .public-player-meta b,
 .public-live-room .public-player-attributes b {
   margin-top:.4rem;
-  font-size:1.1rem;
+  font-size:1.28rem;
   line-height:1.4;
 }
 .public-live-room .public-live-top-grid > .public-current-bid {
@@ -2009,7 +2009,7 @@ h1,h2,h3 { font-family:"Bahnschrift SemiBold","Bahnschrift","Aptos Display","Seg
     grid-column:1/-1;
   }
   .public-live-room .public-player-details h1 {
-    font-size:1.8rem;
+    font-size:2rem;
   }
   .public-live-room .public-player-meta > span,
   .public-live-room .public-player-attributes > span {
@@ -2017,11 +2017,11 @@ h1,h2,h3 { font-family:"Bahnschrift SemiBold","Bahnschrift","Aptos Display","Seg
   }
   .public-live-room .public-player-meta small,
   .public-live-room .public-player-attributes small {
-    font-size:.58rem;
+    font-size:.66rem;
   }
   .public-live-room .public-player-meta b,
   .public-live-room .public-player-attributes b {
-    font-size:.85rem;
+    font-size:1rem;
   }
   .public-live-room .public-live-top-grid > .public-current-bid {
     gap:1rem;
